@@ -4,6 +4,7 @@ import dev.krcboost.*;
 import com.kelco.kamenridercraft.item.base_items.RiderDriverItem;
 import com.kelco.kamenridercraft.world.damagesource.RiderDamageTypes;
 import com.mojang.authlib.GameProfile;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.gametest.framework.GameTest;
@@ -17,17 +18,20 @@ import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.ai.attributes.Attribute;
+import net.minecraft.world.entity.ai.attributes.AttributeInstance;
 import net.minecraft.world.entity.ai.attributes.AttributeModifier;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.component.CustomData;
 import net.minecraft.world.level.GameType;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.entity.player.PlayerEvent;
 import net.neoforged.neoforge.event.entity.player.AttackEntityEvent;
 import net.neoforged.neoforge.common.damagesource.DamageContainer;
+import net.neoforged.neoforge.event.EventHooks;
 import net.neoforged.neoforge.event.entity.living.LivingIncomingDamageEvent;
 import net.neoforged.neoforge.gametest.GameTestHolder;
 import net.neoforged.neoforge.gametest.PrefixGameTestTemplate;
@@ -46,17 +50,28 @@ public final class IntegrationTests {
     static RiderDriverItem kuuga() {
         return (RiderDriverItem)BuiltInRegistries.ITEM.get(ResourceLocation.parse("kamenridercraft:arcle"));
     }
+    /** Wears a complete suit whose transformation has already finished. */
     static void equip(Player player, RiderDriverItem driver) {
+        equipBeforeFirstTick(player, driver);
+        // KRC flags a new form with Update_form until the belt's first server tick starts the animation.
+        // Mock players never tick, and since 1.1.7 KRC counts a pending form as still transforming.
+        CustomData.update(DataComponents.CUSTOM_DATA, player.getItemBySlot(EquipmentSlot.FEET),
+                tag -> tag.putBoolean("Update_form", false));
+        setTransformationTicks(player, 0);
+    }
+    private static void equipBeforeFirstTick(Player player, RiderDriverItem driver) {
         var stack = new ItemStack(driver);
         RiderDriverItem.resetFormItem(stack);
         player.setItemSlot(EquipmentSlot.FEET, stack);
         player.setItemSlot(EquipmentSlot.HEAD, new ItemStack(driver.helmet));
         player.setItemSlot(EquipmentSlot.CHEST, new ItemStack(driver.chestplate));
         player.setItemSlot(EquipmentSlot.LEGS, new ItemStack(driver.leggings));
-        setTransformationTicks(player, 0);
+    }
+    private static AttributeInstance transformationTimer(Player player) {
+        return player.getAttribute(BuiltInRegistries.ATTRIBUTE.getHolderOrThrow(KRC_IS_TRANSFORMING));
     }
     static void setTransformationTicks(Player player, double ticks) {
-        player.getAttribute(BuiltInRegistries.ATTRIBUTE.getHolderOrThrow(KRC_IS_TRANSFORMING)).setBaseValue(ticks);
+        transformationTimer(player).setBaseValue(ticks);
     }
     static void near(GameTestHelper helper, double actual, double expected, String message) {
         helper.assertTrue(Math.abs(actual - expected) < 0.0001, message + ": expected " + expected + ", actual " + actual);
@@ -81,6 +96,35 @@ public final class IntegrationTests {
         }
         helper.assertTrue(drivers > 100 && active > 100, "Expected the actual KRC driver registry");
         KrcBoost.LOGGER.info("Rider Power coverage: {} actual KRC drivers, {} active complete base suits", drivers, active);
+        helper.succeed();
+    }
+
+    /** Runs KRC's own belt tick and countdown instead of preparing its state, as a real player would. */
+    @GameTest(template = "empty", timeoutTicks = 100, batch = "driver_ticks")
+    public static void realTicksGrantTheBuffOnceEachAnimationEnds(GameTestHelper helper) {
+        int drivers = 0, animated = 0, longest = 0;
+        for (Item item : BuiltInRegistries.ITEM) {
+            if (!(item instanceof RiderDriverItem driver)) continue;
+            var player = helper.makeMockPlayer(GameType.SURVIVAL);
+            equipBeforeFirstTick(player, driver);
+            if (!driver.isTransformed(player)) continue;
+            drivers++;
+            int ticks = 0;
+            boolean finished;
+            do {
+                helper.assertTrue(++ticks <= 1200, "Transformation never finished: " + item);
+                player.getInventory().tick();
+                EventHooks.fireEntityTickPost(player);
+                finished = transformationTimer(player).getBaseValue() == 0;
+                helper.assertTrue(BoostEngine.update(player, CONFIG) == finished,
+                        "Buff must match the animation state on tick " + ticks + ": " + item);
+            } while (!finished);
+            helper.assertTrue(player.hasEffect(KrcBoost.RIDER_POWER), "Missing buff after real ticks: " + item);
+            if (ticks > 1) animated++;
+            longest = Math.max(longest, ticks);
+        }
+        helper.assertTrue(drivers > 100 && animated > 100, "Expected KRC transformations to run their animation");
+        KrcBoost.LOGGER.info("Rider Power real-tick coverage: {} KRC drivers, {} animated, longest {} ticks", drivers, animated, longest);
         helper.succeed();
     }
 
